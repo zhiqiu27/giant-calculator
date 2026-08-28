@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { ChartContainer, ChartTooltip, ChartTooltipContent, type ChartConfig } from '@/components/ui/chart';
 import { Input } from '@/components/ui/input';
+import { Slider } from '@/components/ui/slider';
 import { Textarea } from '@/components/ui/textarea';
 
 type Threshold = { amount: number; damage: number };
@@ -28,6 +29,9 @@ const defaultThresholds = `600, 5
 1100, 8
 1300, 9
 1400, 11`;
+
+const MIN_REWARD = 200;
+const MAX_REWARD = 2000;
 
 const distributionConfig = { probability: { label: '概率', color: 'var(--primary)' } } satisfies ChartConfig;
 const curveConfig = { expected: { label: '期望收益', color: 'var(--primary)' } } satisfies ChartConfig;
@@ -79,29 +83,41 @@ function normalCdf(value: number, mean: number, standardDeviation: number) {
 }
 
 function damageDistribution(mean: number, standardDeviation: number, thresholds: Threshold[]) {
-  const outcomes: DamageOutcome[] = [];
-  const belowFirst = normalCdf(thresholds[0].amount, mean, standardDeviation);
-  if (belowFirst > 0) outcomes.push({ damage: 0, probability: belowFirst });
-  thresholds.forEach((threshold, index) => {
-    const lower = normalCdf(threshold.amount, mean, standardDeviation);
-    const upper = index + 1 < thresholds.length ? normalCdf(thresholds[index + 1].amount, mean, standardDeviation) : 1;
-    const probability = Math.max(0, upper - lower);
-    if (probability > 0) outcomes.push({ damage: threshold.damage, probability });
-  });
-  const total = outcomes.reduce((sum, outcome) => sum + outcome.probability, 0);
-  return outcomes.map((outcome) => ({ ...outcome, probability: outcome.probability / total }));
+  const lowerCdf = normalCdf(MIN_REWARD, mean, standardDeviation);
+  const upperCdf = normalCdf(MAX_REWARD, mean, standardDeviation);
+  const normalizer = upperCdf - lowerCdf;
+  if (normalizer < 1e-12) throw new Error('当前均值和标准差在 200—2000 万内的概率过小。');
+  const boundaries = [MIN_REWARD, ...thresholds.map((item) => item.amount).filter((amount) => amount > MIN_REWARD && amount < MAX_REWARD), MAX_REWARD];
+  const outcomes = new Map<number, number>();
+  for (let index = 0; index < boundaries.length - 1; index += 1) {
+    const lower = boundaries[index];
+    const upper = boundaries[index + 1];
+    const midpoint = (lower + upper) / 2;
+    const damage = thresholds.filter((item) => item.amount <= midpoint).at(-1)?.damage ?? 0;
+    const probability = (normalCdf(upper, mean, standardDeviation) - normalCdf(lower, mean, standardDeviation)) / normalizer;
+    outcomes.set(damage, (outcomes.get(damage) ?? 0) + Math.max(0, probability));
+  }
+  return [...outcomes].map(([damage, probability]) => ({ damage, probability }));
 }
 
 function distributionPoints(mean: number, standardDeviation: number) {
   const points: DistributionPoint[] = [];
-  const start = mean - 4 * standardDeviation;
-  const step = (8 * standardDeviation) / 160;
-  for (let index = 0; index <= 160; index += 1) {
-    const value = start + index * step;
+  const normalizer = normalCdf(MAX_REWARD, mean, standardDeviation) - normalCdf(MIN_REWARD, mean, standardDeviation);
+  const step = (MAX_REWARD - MIN_REWARD) / 180;
+  for (let index = 0; index <= 180; index += 1) {
+    const value = MIN_REWARD + index * step;
     const density = Math.exp(-0.5 * ((value - mean) / standardDeviation) ** 2) / (standardDeviation * Math.sqrt(2 * Math.PI));
-    points.push({ value, probability: density * 100 });
+    points.push({ value, probability: (density / normalizer) * 100 });
   }
   return points;
+}
+
+function truncatedMean(mean: number, standardDeviation: number) {
+  const alpha = (MIN_REWARD - mean) / standardDeviation;
+  const beta = (MAX_REWARD - mean) / standardDeviation;
+  const normalizer = normalCdf(MAX_REWARD, mean, standardDeviation) - normalCdf(MIN_REWARD, mean, standardDeviation);
+  const density = (value: number) => Math.exp(-0.5 * value * value) / Math.sqrt(2 * Math.PI);
+  return mean + standardDeviation * (density(alpha) - density(beta)) / normalizer;
 }
 
 function nextHealth(health: number, change: number, maximum: number) {
@@ -127,7 +143,7 @@ function solve(matrix: number[][], vector: number[]) {
   return rows.map((row) => row[size]);
 }
 
-function expectedValue(initial: number, maximum: number, p: number, failureChange: number, meanReward: number, outcomes: DamageOutcome[]) {
+function expectedValue(initial: number, maximum: number, p: number, failureChange: number, meanReward: number, battleCost: number, outcomes: DamageOutcome[]) {
   if (maximum < 1) throw new Error('血量上限必须至少为 1。');
   if (initial < 0 || initial > maximum) throw new Error('初始血量必须在 0 和血量上限之间。');
   if (initial === 0) return 0;
@@ -169,22 +185,25 @@ function expectedValue(initial: number, maximum: number, p: number, failureChang
       if (destination > 0 && outcome.probability > 0) matrix[row][indexes.get(destination)!] -= p * outcome.probability;
     });
   });
-  const result = solve(matrix, states.map(() => p * meanReward))[indexes.get(initial)!];
+  const result = solve(matrix, states.map(() => p * meanReward - battleCost))[indexes.get(initial)!];
   if (!Number.isFinite(result)) throw new Error('当前参数下期望收益超出可计算范围。');
   return result;
 }
 
-function buildResult(initial: number, maximum: number, selectedRate: number, failureChange: number, mean: number, standardDeviation: number, thresholds: Threshold[]): Result {
+function buildResult(initial: number, maximum: number, selectedRate: number, failureChange: number, battleCost: number, mean: number, standardDeviation: number, thresholds: Threshold[]): Result {
+  if (selectedRate < 0.1 || selectedRate > 1) throw new Error('撤离成功率必须在 10% 到 100% 之间。');
+  if (battleCost < 0) throw new Error('每局战备值不能为负数。');
   const outcomes = damageDistribution(mean, standardDeviation, thresholds);
+  const effectiveMean = truncatedMean(mean, standardDeviation);
   const curve: CurvePoint[] = [];
   const rates = new Set<number>();
-  for (let rate = 1; rate <= 100; rate += 1) rates.add(rate);
+  for (let rate = 10; rate <= 100; rate += 1) rates.add(rate);
   rates.add(selectedRate * 100);
   [...rates].sort((a, b) => a - b).forEach((rate) => {
-    try { curve.push({ successRate: rate, expected: expectedValue(initial, maximum, rate / 100, failureChange, mean, outcomes) }); }
+    try { curve.push({ successRate: rate, expected: expectedValue(initial, maximum, rate / 100, failureChange, effectiveMean, battleCost, outcomes) }); }
     catch { curve.push({ successRate: rate, expected: null }); }
   });
-  const selectedExpected = expectedValue(initial, maximum, selectedRate, failureChange, mean, outcomes);
+  const selectedExpected = expectedValue(initial, maximum, selectedRate, failureChange, effectiveMean, battleCost, outcomes);
   return { distribution: distributionPoints(mean, standardDeviation), curve, selectedRate: selectedRate * 100, selectedExpected, thresholds };
 }
 
@@ -193,19 +212,21 @@ export default function Home() {
   const [maximumHealth, setMaximumHealth] = useState('20');
   const [successProbability, setSuccessProbability] = useState('50');
   const [failureChange, setFailureChange] = useState('-1');
+  const [battleCost, setBattleCost] = useState('0');
   const [mean, setMean] = useState('1000');
   const [standardDeviation, setStandardDeviation] = useState('200');
   const [thresholdText, setThresholdText] = useState(defaultThresholds);
   const [error, setError] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
-  const [result, setResult] = useState<Result>(() => buildResult(11, 20, 0.5, -1, 1000, 200, parseThresholds(defaultThresholds)));
+  const [result, setResult] = useState<Result>(() => buildResult(11, 20, 0.5, -1, 0, 1000, 200, parseThresholds(defaultThresholds)));
   const edit = (setter: (value: string) => void) => (value: string) => { setter(value); setDirty(true); setError(null); };
   const calculate = () => {
     try {
       const parsedMean = parseNumber(mean, '收益均值');
       const parsedStd = parseNumber(standardDeviation, '收益标准差');
-      if (parsedStd <= 0) throw new Error('收益标准差必须大于 0。');
-      const nextResult = buildResult(parseInteger(initialHealth, '初始血量'), parseInteger(maximumHealth, '血量上限'), parsePercent(successProbability, '撤离成功率'), parseInteger(failureChange, '失败血量变化'), parsedMean, parsedStd, parseThresholds(thresholdText));
+      if (parsedMean < MIN_REWARD || parsedMean > MAX_REWARD) throw new Error('收益均值必须在 200—2000 万之间。');
+      if (parsedStd < 20 || parsedStd > 600) throw new Error('收益标准差必须在 20—600 万之间。');
+      const nextResult = buildResult(parseInteger(initialHealth, '初始血量'), parseInteger(maximumHealth, '血量上限'), parsePercent(successProbability, '撤离成功率'), parseInteger(failureChange, '失败血量变化'), parseNumber(battleCost, '每局战备值'), parsedMean, parsedStd, parseThresholds(thresholdText));
       setResult(nextResult); setDirty(false); setError(null);
     } catch (caught) { setError(caught instanceof Error ? caught.message : '计算失败。'); }
   };
@@ -225,32 +246,36 @@ export default function Home() {
               <div className="grid gap-4 sm:grid-cols-2">
                 <Field label="初始血量" hint="订单开始"><Input inputMode="numeric" value={initialHealth} onChange={(e) => edit(setInitialHealth)(e.target.value)} /></Field>
                 <Field label="血量上限" hint="回血上限"><Input inputMode="numeric" value={maximumHealth} onChange={(e) => edit(setMaximumHealth)(e.target.value)} /></Field>
-                <Field label="撤离成功率" hint="0—100%"><PercentInput value={successProbability} onChange={edit(setSuccessProbability)} /></Field>
+                <Field label="撤离成功率" hint="10—100%"><PercentInput value={successProbability} onChange={edit(setSuccessProbability)} /></Field>
                 <Field label="失败血量变化" hint="正数回血"><Input inputMode="numeric" value={failureChange} onChange={(e) => edit(setFailureChange)(e.target.value)} /></Field>
-                <Field label="收益均值（万）" hint="高斯分布 μ"><Input inputMode="decimal" value={mean} onChange={(e) => edit(setMean)(e.target.value)} /></Field>
-                <Field label="收益标准差（万）" hint="高斯分布 σ"><Input inputMode="decimal" value={standardDeviation} onChange={(e) => edit(setStandardDeviation)(e.target.value)} /></Field>
+                <Field label="每局战备值（万）" hint="每次开局必扣"><Input inputMode="decimal" value={battleCost} onChange={(e) => edit(setBattleCost)(e.target.value)} /></Field>
               </div>
               <Field label="金额门槛与扣血规则" hint="每行：金额门槛, 扣血量"><Textarea className="min-h-40 resize-y font-mono leading-7 tabular-nums" value={thresholdText} spellCheck={false} onChange={(e) => edit(setThresholdText)(e.target.value)} /></Field>
-              <p className="rounded-lg border border-dashed border-border bg-muted/35 px-3 py-2 text-xs leading-5 text-muted-foreground">收益采用完整高斯分布，不截断负值。达到多个门槛时按最高门槛扣血；低于最低门槛扣 0 滴。</p>
-              {error && <Alert variant="destructive"><CircleAlert /><AlertTitle>无法计算</AlertTitle><AlertDescription>{error}</AlertDescription></Alert>}
-              <Button size="lg" className="h-12 w-full bg-primary text-base font-bold text-primary-foreground shadow-lg shadow-primary/15 hover:bg-primary/85" onClick={calculate}><Calculator data-icon="inline-start" />确认分布并计算</Button>
+              <p className="rounded-lg border border-dashed border-border bg-muted/35 px-3 py-2 text-xs leading-5 text-muted-foreground">每次开局先扣除战备值；成功时再获得撤离收益并按最高金额门槛扣血。低于最低门槛扣 0 滴。</p>
             </CardContent>
           </Card>
 
           <Card className="border border-border/80 bg-card/88 shadow-2xl shadow-black/20">
             <CardHeader><CardTitle className="flex items-center gap-2 text-lg"><LineChartIcon className="size-5 text-primary" />当前收益高斯分布</CardTitle><CardDescription>{dirty ? '参数已修改，点击确认后更新图表。' : `均值 ${mean} 万 · 标准差 ${standardDeviation} 万`}</CardDescription></CardHeader>
-            <CardContent>
+            <CardContent className="space-y-5">
+              <div className="grid gap-4 rounded-xl border border-border/70 bg-muted/20 p-4">
+                <RangeControl label="收益均值（万）" value={mean} min={200} max={2000} step={10} onChange={edit(setMean)} />
+                <RangeControl label="收益标准差（万）" value={standardDeviation} min={20} max={600} step={10} onChange={edit(setStandardDeviation)} />
+                <p className="text-xs leading-5 text-muted-foreground">仅计算 200—2000 万范围内的收益，并将区间内概率重新归一化为 100%。</p>
+              </div>
               <ChartContainer config={distributionConfig} className="h-[360px] w-full aspect-auto">
                 <AreaChart data={result.distribution} margin={{ top: 12, right: 18, bottom: 28, left: 16 }}>
                   <defs><linearGradient id="distributionFill" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="var(--color-probability)" stopOpacity={0.45} /><stop offset="95%" stopColor="var(--color-probability)" stopOpacity={0.02} /></linearGradient></defs>
                   <CartesianGrid vertical={false} strokeDasharray="3 3" />
-                  <XAxis type="number" dataKey="value" domain={['dataMin', 'dataMax']} tickFormatter={(value) => Math.round(value).toString()} label={{ value: '收益（万）', position: 'insideBottom', offset: -16 }} />
+                  <XAxis type="number" dataKey="value" domain={[MIN_REWARD, MAX_REWARD]} tickFormatter={(value) => Math.round(value).toString()} label={{ value: '收益（万）', position: 'insideBottom', offset: -16 }} />
                   <YAxis tickFormatter={(value) => `${Number(value).toFixed(2)}%`} width={66} label={{ value: '概率（每1万）', angle: -90, position: 'insideLeft' }} />
                   <ChartTooltip content={<ChartTooltipContent labelFormatter={(_, payload) => payload?.[0] ? `收益：${Number(payload[0].payload.value).toFixed(1)} 万` : ''} formatter={(value) => <span className="font-mono">{Number(value).toFixed(4)}%</span>} />} />
                   {result.thresholds.map((threshold) => <ReferenceLine key={threshold.amount} x={threshold.amount} stroke="var(--border)" strokeDasharray="4 4" />)}
                   <Area type="monotone" dataKey="probability" stroke="var(--color-probability)" fill="url(#distributionFill)" strokeWidth={2.5} isAnimationActive={false} />
                 </AreaChart>
               </ChartContainer>
+              {error && <Alert variant="destructive"><CircleAlert /><AlertTitle>无法计算</AlertTitle><AlertDescription>{error}</AlertDescription></Alert>}
+              <Button size="lg" className="h-12 w-full bg-primary text-base font-bold text-primary-foreground shadow-lg shadow-primary/15 hover:bg-primary/85" onClick={calculate}><Calculator data-icon="inline-start" />确认分布并计算</Button>
             </CardContent>
           </Card>
         </div>
@@ -261,14 +286,14 @@ export default function Home() {
             <ChartContainer config={curveConfig} className="h-[430px] w-full aspect-auto">
               <LineChart data={result.curve} margin={{ top: 16, right: 170, bottom: 28, left: 24 }}>
                 <CartesianGrid vertical={false} strokeDasharray="3 3" />
-                <XAxis type="number" dataKey="successRate" domain={[0, 100]} tickFormatter={(value) => `${value}%`} label={{ value: '撤离成功率', position: 'insideBottom', offset: -16 }} />
+                <XAxis type="number" dataKey="successRate" domain={[10, 100]} tickFormatter={(value) => `${value}%`} label={{ value: '撤离成功率', position: 'insideBottom', offset: -16 }} />
                 <YAxis tickFormatter={(value) => Number(value).toLocaleString('zh-CN', { maximumFractionDigits: 0 })} width={82} label={{ value: '期望收益（万）', angle: -90, position: 'insideLeft' }} />
-                <ChartTooltip content={<ChartTooltipContent labelFormatter={(_, payload) => payload?.[0] ? `撤离率：${Number(payload[0].payload.successRate).toFixed(1)}%` : ''} formatter={(value) => <span className="font-mono">{Number(value).toFixed(1)} 万</span>} />} />
+                <ChartTooltip content={<ChartTooltipContent labelFormatter={(_, payload) => payload?.[0] ? <div><p className="mb-1 text-primary">{tenGameSummary(Number(payload[0].payload.successRate))}</p><p>撤离率：{Number(payload[0].payload.successRate).toFixed(1)}%</p></div> : ''} formatter={(value) => <span className="font-mono">{Number(value).toFixed(1)} 万</span>} />} />
                 <Line type="monotone" dataKey="expected" stroke="var(--color-expected)" strokeWidth={2.5} dot={false} connectNulls={false} isAnimationActive={false} />
                 <ReferenceDot x={result.selectedRate} y={result.selectedExpected} r={6} fill="var(--primary)" stroke="var(--foreground)" strokeWidth={2} label={{ value: `(${result.selectedRate.toFixed(1)}%，${result.selectedExpected.toFixed(1)}万)`, position: 'right', fill: 'var(--foreground)', fontSize: 13 }} />
               </LineChart>
             </ChartContainer>
-            <div className="mt-3 flex gap-3 rounded-xl border border-border/70 bg-muted/25 p-4 text-sm leading-6 text-muted-foreground"><ShieldCheck className="mt-0.5 size-5 shrink-0 text-primary" /><p>采用有限状态马尔可夫奖励过程精确求解。高斯分布决定各扣血区间的概率，曲线逐点计算 1%—100% 撤离率。</p></div>
+            <div className="mt-3 flex gap-3 rounded-xl border border-border/70 bg-muted/25 p-4 text-sm leading-6 text-muted-foreground"><ShieldCheck className="mt-0.5 size-5 shrink-0 text-primary" /><p>采用有限状态马尔可夫奖励过程精确求解。高斯分布决定各扣血区间的概率，曲线逐点计算 10%—100% 撤离率，并扣除每次开局的战备值。</p></div>
           </CardContent>
         </Card>
       </div>
@@ -278,6 +303,19 @@ export default function Home() {
 
 function Field({ label, hint, children }: { label: string; hint: string; children: React.ReactNode }) {
   return <label className="block space-y-2"><span className="flex items-baseline justify-between gap-3"><span className="text-sm font-semibold">{label}</span><span className="text-xs text-muted-foreground">{hint}</span></span>{children}</label>;
+}
+
+function RangeControl({ label, value, min, max, step, onChange }: { label: string; value: string; min: number; max: number; step: number; onChange: (value: string) => void }) {
+  const parsed = Number(value);
+  const sliderValue = Number.isFinite(parsed) ? Math.min(max, Math.max(min, parsed)) : min;
+  return <label className="grid gap-2"><span className="flex items-center justify-between text-sm font-semibold"><span>{label}</span><span className="text-xs font-normal text-muted-foreground">{min}—{max}</span></span><span className="flex items-center gap-4"><Slider value={[sliderValue]} min={min} max={max} step={step} onValueChange={(next) => onChange(String(next[0]))} aria-label={label} /><Input className="w-24 shrink-0 text-right font-mono tabular-nums" inputMode="decimal" min={min} max={max} value={value} onChange={(event) => onChange(event.target.value)} /></span></label>;
+}
+
+function tenGameSummary(rate: number) {
+  const expected = rate / 10;
+  const lower = Math.floor(expected);
+  const upper = Math.ceil(expected);
+  return lower === upper ? `平均10局撤离${lower}局` : `平均10局撤离${lower}–${upper}局`;
 }
 
 function PercentInput({ value, onChange }: { value: string; onChange: (value: string) => void }) {
