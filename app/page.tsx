@@ -219,6 +219,12 @@ export default function Home() {
   const [error, setError] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
   const [result, setResult] = useState<Result>(() => buildResult(11, 20, 0.5, -1, 0, 1000, 200, parseThresholds(defaultThresholds)));
+  const liveMean = Number(mean);
+  const liveStandardDeviation = Number(standardDeviation);
+  const liveDistribution = Number.isFinite(liveMean) && liveMean >= MIN_REWARD && liveMean <= MAX_REWARD
+    && Number.isFinite(liveStandardDeviation) && liveStandardDeviation >= 20 && liveStandardDeviation <= 600
+    ? distributionPoints(liveMean, liveStandardDeviation)
+    : result.distribution;
   const edit = (setter: (value: string) => void) => (value: string) => { setter(value); setDirty(true); setError(null); };
   const calculate = () => {
     try {
@@ -256,7 +262,7 @@ export default function Home() {
           </Card>
 
           <Card className="border border-border/80 bg-card/88 shadow-2xl shadow-black/20">
-            <CardHeader><CardTitle className="flex items-center gap-2 text-lg"><LineChartIcon className="size-5 text-primary" />当前收益高斯分布</CardTitle><CardDescription>{dirty ? '参数已修改，点击确认后更新图表。' : `均值 ${mean} 万 · 标准差 ${standardDeviation} 万`}</CardDescription></CardHeader>
+            <CardHeader><CardTitle className="flex items-center gap-2 text-lg"><LineChartIcon className="size-5 text-primary" />当前收益高斯分布</CardTitle><CardDescription>均值 {mean || '—'} 万 · 标准差 {standardDeviation || '—'} 万</CardDescription></CardHeader>
             <CardContent className="space-y-5">
               <div className="grid gap-4 rounded-xl border border-border/70 bg-muted/20 p-4">
                 <RangeControl label="收益均值（万）" value={mean} min={200} max={2000} step={10} onChange={edit(setMean)} />
@@ -264,7 +270,7 @@ export default function Home() {
                 <p className="text-xs leading-5 text-muted-foreground">仅计算 200—2000 万范围内的收益，并将区间内概率重新归一化为 100%。</p>
               </div>
               <ChartContainer config={distributionConfig} className="h-[360px] w-full aspect-auto">
-                <AreaChart data={result.distribution} margin={{ top: 12, right: 18, bottom: 28, left: 16 }}>
+                <AreaChart data={liveDistribution} margin={{ top: 12, right: 18, bottom: 28, left: 16 }}>
                   <defs><linearGradient id="distributionFill" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="var(--color-probability)" stopOpacity={0.45} /><stop offset="95%" stopColor="var(--color-probability)" stopOpacity={0.02} /></linearGradient></defs>
                   <CartesianGrid vertical={false} strokeDasharray="3 3" />
                   <XAxis type="number" dataKey="value" domain={[MIN_REWARD, MAX_REWARD]} tickFormatter={(value) => Math.round(value).toString()} label={{ value: '收益（万）', position: 'insideBottom', offset: -16 }} />
@@ -274,14 +280,12 @@ export default function Home() {
                   <Area type="monotone" dataKey="probability" stroke="var(--color-probability)" fill="url(#distributionFill)" strokeWidth={2.5} isAnimationActive={false} />
                 </AreaChart>
               </ChartContainer>
-              {error && <Alert variant="destructive"><CircleAlert /><AlertTitle>无法计算</AlertTitle><AlertDescription>{error}</AlertDescription></Alert>}
-              <Button size="lg" className="h-12 w-full bg-primary text-base font-bold text-primary-foreground shadow-lg shadow-primary/15 hover:bg-primary/85" onClick={calculate}><Calculator data-icon="inline-start" />确认分布并计算</Button>
             </CardContent>
           </Card>
         </div>
 
         <Card className="result-card mt-5 border border-primary/30 bg-card shadow-2xl shadow-black/25">
-          <CardHeader><CardTitle className="flex items-center gap-2 text-lg"><Calculator className="size-5 text-primary" />撤离成功率与期望收益</CardTitle><CardDescription>圆点表示当前输入的撤离成功率。移动到曲线上可查看其他成功率的期望收益。</CardDescription></CardHeader>
+          <CardHeader><CardTitle className="flex items-center gap-2 text-lg"><Calculator className="size-5 text-primary" />撤离成功率与期望收益</CardTitle><CardDescription>{dirty ? '参数已修改，点击下方按钮计算最终结果。' : '圆点表示当前输入的撤离成功率。移动到曲线上可查看其他成功率的期望收益。'}</CardDescription></CardHeader>
           <CardContent>
             <ChartContainer config={curveConfig} className="h-[430px] w-full aspect-auto">
               <LineChart data={result.curve} margin={{ top: 16, right: 170, bottom: 28, left: 24 }}>
@@ -294,6 +298,8 @@ export default function Home() {
               </LineChart>
             </ChartContainer>
             <div className="mt-3 flex gap-3 rounded-xl border border-border/70 bg-muted/25 p-4 text-sm leading-6 text-muted-foreground"><ShieldCheck className="mt-0.5 size-5 shrink-0 text-primary" /><p>采用有限状态马尔可夫奖励过程精确求解。高斯分布决定各扣血区间的概率，曲线逐点计算 10%—100% 撤离率，并扣除每次开局的战备值。</p></div>
+            {error && <Alert className="mt-4" variant="destructive"><CircleAlert /><AlertTitle>无法计算</AlertTitle><AlertDescription>{error}</AlertDescription></Alert>}
+            <Button size="lg" className="mt-4 h-12 w-full bg-primary text-base font-bold text-primary-foreground shadow-lg shadow-primary/15 hover:bg-primary/85" onClick={calculate}><Calculator data-icon="inline-start" />计算最终结果</Button>
           </CardContent>
         </Card>
       </div>
@@ -308,7 +314,7 @@ function Field({ label, hint, children }: { label: string; hint: string; childre
 function RangeControl({ label, value, min, max, step, onChange }: { label: string; value: string; min: number; max: number; step: number; onChange: (value: string) => void }) {
   const parsed = Number(value);
   const sliderValue = Number.isFinite(parsed) ? Math.min(max, Math.max(min, parsed)) : min;
-  return <label className="grid gap-2"><span className="flex items-center justify-between text-sm font-semibold"><span>{label}</span><span className="text-xs font-normal text-muted-foreground">{min}—{max}</span></span><span className="flex items-center gap-4"><Slider value={[sliderValue]} min={min} max={max} step={step} onValueChange={(next) => onChange(String(next[0]))} aria-label={label} /><Input className="w-24 shrink-0 text-right font-mono tabular-nums" inputMode="decimal" min={min} max={max} value={value} onChange={(event) => onChange(event.target.value)} /></span></label>;
+  return <label className="grid gap-2"><span className="flex items-center justify-between text-sm font-semibold"><span>{label}</span><span className="text-xs font-normal text-muted-foreground">{min}—{max}</span></span><span className="flex items-center gap-4"><Slider value={sliderValue} min={min} max={max} step={step} onValueChange={(next) => onChange(String(next))} aria-label={label} /><Input className="w-24 shrink-0 text-right font-mono tabular-nums" inputMode="decimal" min={min} max={max} value={value} onChange={(event) => onChange(event.target.value)} /></span></label>;
 }
 
 function tenGameSummary(rate: number) {
