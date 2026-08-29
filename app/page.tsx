@@ -314,7 +314,7 @@ function Field({ label, hint, children }: { label: string; hint: string; childre
 function RangeControl({ label, value, min, max, step, onChange }: { label: string; value: string; min: number; max: number; step: number; onChange: (value: string) => void }) {
   const parsed = Number(value);
   const sliderValue = Number.isFinite(parsed) ? Math.min(max, Math.max(min, parsed)) : min;
-  return <label className="grid gap-2"><span className="flex items-center justify-between text-sm font-semibold"><span>{label}</span><span className="text-xs font-normal text-muted-foreground">{min}—{max}</span></span><span className="flex items-center gap-4"><Slider value={sliderValue} min={min} max={max} step={step} onValueChange={(next) => onChange(String(next))} aria-label={label} /><Input className="w-24 shrink-0 text-right font-mono tabular-nums" inputMode="decimal" min={min} max={max} value={value} onChange={(event) => onChange(event.target.value)} /></span></label>;
+  return <div className="grid gap-2"><span className="flex items-center justify-between text-sm font-semibold"><span>{label}</span><span className="text-xs font-normal text-muted-foreground">{min}—{max}</span></span><span className="flex items-center gap-4"><Slider value={sliderValue} min={min} max={max} step={step} onValueChange={(next) => onChange(String(next))} aria-label={label} /><Input aria-label={`${label}输入框`} className="w-24 shrink-0 text-right font-mono tabular-nums" inputMode="decimal" min={min} max={max} value={value} onChange={(event) => onChange(event.target.value)} /></span></div>;
 }
 
 function tenGameSummary(rate: number) {
