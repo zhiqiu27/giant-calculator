@@ -13,7 +13,7 @@ import { Textarea } from '@/components/ui/textarea';
 
 type Threshold = { amount: number; damage: number };
 type DamageOutcome = { damage: number; probability: number };
-type DistributionPoint = { value: number; probability: number };
+type DistributionPoint = { value: number; probability: number; bucketLow: number; bucketHigh: number; bucketLabel: string; bucketProbability: number };
 type CurvePoint = { successRate: number; expected: number | null };
 type Result = {
   distribution: DistributionPoint[];
@@ -25,13 +25,16 @@ type Result = {
 
 const defaultThresholds = `600, 5
 700, 6
-900, 7
-1100, 8
-1300, 9
-1400, 11`;
+800, 7
+1000, 8
+1200, 9
+1400, 11
+1600, 13`;
 
 const MIN_REWARD = 200;
 const MAX_REWARD = 2000;
+const DISTRIBUTION_BUCKET_WIDTH = 100;
+const DISTRIBUTION_BUCKET_COUNT = (MAX_REWARD - MIN_REWARD) / DISTRIBUTION_BUCKET_WIDTH;
 
 const distributionConfig = { probability: { label: '概率', color: 'var(--primary)' } } satisfies ChartConfig;
 const curveConfig = { expected: { label: '期望收益', color: 'var(--primary)' } } satisfies ChartConfig;
@@ -100,6 +103,12 @@ function damageDistribution(mean: number, standardDeviation: number, thresholds:
   return [...outcomes].map(([damage, probability]) => ({ damage, probability }));
 }
 
+function bucketBounds(value: number) {
+  const bucketIndex = Math.min(DISTRIBUTION_BUCKET_COUNT - 1, Math.floor((value - MIN_REWARD) / DISTRIBUTION_BUCKET_WIDTH));
+  const low = MIN_REWARD + bucketIndex * DISTRIBUTION_BUCKET_WIDTH;
+  return { low, high: low + DISTRIBUTION_BUCKET_WIDTH };
+}
+
 function distributionPoints(mean: number, standardDeviation: number) {
   const points: DistributionPoint[] = [];
   const normalizer = normalCdf(MAX_REWARD, mean, standardDeviation) - normalCdf(MIN_REWARD, mean, standardDeviation);
@@ -107,7 +116,9 @@ function distributionPoints(mean: number, standardDeviation: number) {
   for (let index = 0; index <= 180; index += 1) {
     const value = MIN_REWARD + index * step;
     const density = Math.exp(-0.5 * ((value - mean) / standardDeviation) ** 2) / (standardDeviation * Math.sqrt(2 * Math.PI));
-    points.push({ value, probability: (density / normalizer) * 100 });
+    const { low: bucketLow, high: bucketHigh } = bucketBounds(value);
+    const bucketProbability = ((normalCdf(bucketHigh, mean, standardDeviation) - normalCdf(bucketLow, mean, standardDeviation)) / normalizer) * 100;
+    points.push({ value, probability: (density / normalizer) * 100, bucketLow, bucketHigh, bucketLabel: `${bucketLow}–${bucketHigh} 万`, bucketProbability });
   }
   return points;
 }
@@ -208,23 +219,36 @@ function buildResult(initial: number, maximum: number, selectedRate: number, fai
 }
 
 export default function Home() {
-  const [initialHealth, setInitialHealth] = useState('11');
-  const [maximumHealth, setMaximumHealth] = useState('20');
-  const [successProbability, setSuccessProbability] = useState('50');
-  const [failureChange, setFailureChange] = useState('-1');
-  const [battleCost, setBattleCost] = useState('0');
+  const [initialHealth, setInitialHealth] = useState('20');
+  const [maximumHealth, setMaximumHealth] = useState('30');
+  const [successProbability, setSuccessProbability] = useState('30');
+  const [failureChange, setFailureChange] = useState('2');
+  const [battleCost, setBattleCost] = useState('62');
   const [mean, setMean] = useState('1000');
   const [standardDeviation, setStandardDeviation] = useState('200');
   const [thresholdText, setThresholdText] = useState(defaultThresholds);
   const [error, setError] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
-  const [result, setResult] = useState<Result>(() => buildResult(11, 20, 0.5, -1, 0, 1000, 200, parseThresholds(defaultThresholds)));
+  const [hoveredBucket, setHoveredBucket] = useState<{ low: number; high: number } | null>(null);
+  const [result, setResult] = useState<Result>(() => buildResult(
+    parseInteger(initialHealth, '初始血量'),
+    parseInteger(maximumHealth, '血量上限'),
+    parsePercent(successProbability, '撤离成功率'),
+    parseInteger(failureChange, '失败血量变化'),
+    parseNumber(battleCost, '每局战备值'),
+    parseNumber(mean, '收益均值'),
+    parseNumber(standardDeviation, '收益标准差'),
+    parseThresholds(thresholdText),
+  ));
   const liveMean = Number(mean);
   const liveStandardDeviation = Number(standardDeviation);
   const liveDistribution = Number.isFinite(liveMean) && liveMean >= MIN_REWARD && liveMean <= MAX_REWARD
     && Number.isFinite(liveStandardDeviation) && liveStandardDeviation >= 20 && liveStandardDeviation <= 600
     ? distributionPoints(liveMean, liveStandardDeviation)
     : result.distribution;
+  const highlightRange = hoveredBucket
+    ? { low: (hoveredBucket.low - MIN_REWARD) / (MAX_REWARD - MIN_REWARD), high: (hoveredBucket.high - MIN_REWARD) / (MAX_REWARD - MIN_REWARD) }
+    : null;
   const edit = (setter: (value: string) => void) => (value: string) => { setter(value); setDirty(true); setError(null); };
   const calculate = () => {
     try {
@@ -270,14 +294,34 @@ export default function Home() {
                 <p className="text-xs leading-5 text-muted-foreground">仅计算 200—2000 万范围内的收益，并将区间内概率重新归一化为 100%。</p>
               </div>
               <ChartContainer config={distributionConfig} className="h-[360px] w-full aspect-auto">
-                <AreaChart data={liveDistribution} margin={{ top: 12, right: 18, bottom: 28, left: 16 }}>
-                  <defs><linearGradient id="distributionFill" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="var(--color-probability)" stopOpacity={0.45} /><stop offset="95%" stopColor="var(--color-probability)" stopOpacity={0.02} /></linearGradient></defs>
+                <AreaChart
+                  data={liveDistribution}
+                  margin={{ top: 12, right: 18, bottom: 28, left: 16 }}
+                  onMouseMove={(state) => {
+                    if (typeof state?.activeLabel === 'number') setHoveredBucket(bucketBounds(state.activeLabel));
+                  }}
+                  onMouseLeave={() => setHoveredBucket(null)}
+                >
+                  <defs>
+                    <linearGradient id="distributionFill" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="var(--color-probability)" stopOpacity={0.45} /><stop offset="95%" stopColor="var(--color-probability)" stopOpacity={0.02} /></linearGradient>
+                    {highlightRange && (
+                      <linearGradient id="distributionHighlight" x1="0" y1="0" x2="1" y2="0">
+                        <stop offset={highlightRange.low} stopColor="var(--color-probability)" stopOpacity={0} />
+                        <stop offset={highlightRange.low} stopColor="var(--color-probability)" stopOpacity={0.55} />
+                        <stop offset={highlightRange.high} stopColor="var(--color-probability)" stopOpacity={0.55} />
+                        <stop offset={highlightRange.high} stopColor="var(--color-probability)" stopOpacity={0} />
+                      </linearGradient>
+                    )}
+                  </defs>
                   <CartesianGrid vertical={false} strokeDasharray="3 3" />
                   <XAxis type="number" dataKey="value" domain={[MIN_REWARD, MAX_REWARD]} tickFormatter={(value) => Math.round(value).toString()} label={{ value: '收益（万）', position: 'insideBottom', offset: -16 }} />
                   <YAxis tickFormatter={(value) => `${Number(value).toFixed(2)}%`} width={66} label={{ value: '概率（每1万）', angle: -90, position: 'insideLeft' }} />
-                  <ChartTooltip content={<ChartTooltipContent labelFormatter={(_, payload) => payload?.[0] ? `收益：${Number(payload[0].payload.value).toFixed(1)} 万` : ''} formatter={(value) => <span className="font-mono">{Number(value).toFixed(4)}%</span>} />} />
+                  <ChartTooltip content={<ChartTooltipContent labelFormatter={(_, payload) => payload?.[0] ? `收益区间：${payload[0].payload.bucketLabel}` : ''} formatter={(_value, _name, _entry, _index, payload) => <span className="font-mono">{(payload as unknown as DistributionPoint).bucketProbability.toFixed(2)}%</span>} />} />
                   {result.thresholds.map((threshold) => <ReferenceLine key={threshold.amount} x={threshold.amount} stroke="var(--border)" strokeDasharray="4 4" />)}
                   <Area type="monotone" dataKey="probability" stroke="var(--color-probability)" fill="url(#distributionFill)" strokeWidth={2.5} isAnimationActive={false} />
+                  {highlightRange && <Area type="monotone" data={liveDistribution} dataKey="probability" stroke="none" fill="url(#distributionHighlight)" isAnimationActive={false} />}
+                  {hoveredBucket && <ReferenceLine segment={[{ x: hoveredBucket.low, y: 0 }, { x: hoveredBucket.low, y: liveDistribution.find((point) => point.value === hoveredBucket.low)?.probability ?? 0 }]} stroke="var(--foreground)" strokeWidth={1.5} label={{ value: `${hoveredBucket.low}万`, position: 'bottom', fill: 'var(--foreground)', fontSize: 12 }} />}
+                  {hoveredBucket && <ReferenceLine segment={[{ x: hoveredBucket.high, y: 0 }, { x: hoveredBucket.high, y: liveDistribution.find((point) => point.value === hoveredBucket.high)?.probability ?? 0 }]} stroke="var(--foreground)" strokeWidth={1.5} label={{ value: `${hoveredBucket.high}万`, position: 'bottom', fill: 'var(--foreground)', fontSize: 12 }} />}
                 </AreaChart>
               </ChartContainer>
             </CardContent>
